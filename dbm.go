@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/lib/pq"
@@ -65,9 +66,15 @@ type SlowQueryIngestReq struct {
 	RowsReturned       int64   `json:"rows_returned"`
 }
 
+var dbPollRunning atomic.Bool
+
+const maxConcurrentDBPolls = 4
+
 func fetchDBConfigs(client *http.Client, cfg Config) ([]DBInstanceConfigItem, error) {
 	endpoint := cfg.BaseURL + "/api/ingest/db-instances/config"
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +84,7 @@ func fetchDBConfigs(client *http.Client, cfg Config) ([]DBInstanceConfigItem, er
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("status=%d", resp.StatusCode)
@@ -92,6 +99,12 @@ func fetchDBConfigs(client *http.Client, cfg Config) ([]DBInstanceConfigItem, er
 }
 
 func pollAllDatabases(client *http.Client, cfg Config, logger *log.Logger) {
+	if !dbPollRunning.CompareAndSwap(false, true) {
+		logger.Printf("db poll skipped: previous cycle still running")
+		return
+	}
+	defer dbPollRunning.Store(false)
+
 	configs, err := fetchDBConfigs(client, cfg)
 	if err != nil || len(configs) == 0 {
 		if err != nil {
@@ -100,14 +113,27 @@ func pollAllDatabases(client *http.Client, cfg Config, logger *log.Logger) {
 		return
 	}
 
+	sem := make(chan struct{}, maxConcurrentDBPolls)
+	var wg sync.WaitGroup
 	for _, dbCfg := range configs {
-		switch strings.ToLower(strings.TrimSpace(dbCfg.Engine)) {
-		case "postgresql", "postgres":
-			go pollPostgres(client, cfg, logger, dbCfg)
-		case "redis":
-			go pollRedis(client, cfg, logger, dbCfg)
+		engine := strings.ToLower(strings.TrimSpace(dbCfg.Engine))
+		if engine != "postgresql" && engine != "postgres" && engine != "redis" {
+			continue
 		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(item DBInstanceConfigItem, eng string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			switch eng {
+			case "postgresql", "postgres":
+				pollPostgres(client, cfg, logger, item)
+			case "redis":
+				pollRedis(client, cfg, logger, item)
+			}
+		}(dbCfg, engine)
 	}
+	wg.Wait()
 }
 
 func quoteLibpqValue(v string) string {
@@ -238,9 +264,19 @@ func pollPostgres(client *http.Client, cfg Config, logger *log.Logger, dbCfg DBI
 }
 
 func sendDBMetrics(client *http.Client, cfg Config, logger *log.Logger, req DBMetricIngestReq) {
-	body, _ := json.Marshal(req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		logger.Printf("db metrics marshal failed: %v", err)
+		return
+	}
 	endpoint := cfg.BaseURL + "/api/ingest/db-metrics"
-	httpReq, _ := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		logger.Printf("db metrics request failed: %v", err)
+		return
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-Agent-Token", cfg.Token)
 
@@ -249,13 +285,23 @@ func sendDBMetrics(client *http.Client, cfg Config, logger *log.Logger, req DBMe
 		logger.Printf("db metrics ingest failed: %v", err)
 		return
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 }
 
 func sendSlowQueries(client *http.Client, cfg Config, logger *log.Logger, reqs []SlowQueryIngestReq) {
-	body, _ := json.Marshal(reqs)
+	body, err := json.Marshal(reqs)
+	if err != nil {
+		logger.Printf("slow queries marshal failed: %v", err)
+		return
+	}
 	endpoint := cfg.BaseURL + "/api/ingest/slow-queries"
-	httpReq, _ := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		logger.Printf("slow queries request failed: %v", err)
+		return
+	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-Agent-Token", cfg.Token)
 
@@ -264,7 +310,7 @@ func sendSlowQueries(client *http.Client, cfg Config, logger *log.Logger, reqs [
 		logger.Printf("slow queries ingest failed: %v", err)
 		return
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 }
 
 func pollRedis(client *http.Client, cfg Config, logger *log.Logger, dbCfg DBInstanceConfigItem) {

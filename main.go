@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kardianos/service"
@@ -312,10 +315,54 @@ func buildRunArgs(cfg Config) []string {
 	return args
 }
 
+func effectiveTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 10 * time.Second
+	}
+	return d
+}
+
+func newBackendHTTPClient(timeout time.Duration) *http.Client {
+	timeout = effectiveTimeout(timeout)
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ResponseHeaderTimeout: timeout,
+		},
+	}
+}
+
+// drainAndClose drains up to 64 KiB of unread response body so Go's HTTP/1.1
+// transport can safely reuse the underlying connection, then closes the body.
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64*1024))
+	_ = body.Close()
+}
+
 func runAgent(cfg Config, logger *log.Logger, stopCh <-chan struct{}) {
 	logger.Printf("starting omnipulse-agent %s interval=%s url=%s", Version, cfg.Interval, cfg.BaseURL)
 
-	client := &http.Client{Timeout: cfg.Timeout}
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	client := newBackendHTTPClient(cfg.Timeout)
+	defer client.CloseIdleConnections()
+	defer closeDockerHTTPClient()
+	defer closeStorageHTTPClient()
 	prevNet := NetTotals{}
 	hasPrev := false
 	prevIfaces := map[string]gnet.IOCountersStat{}
@@ -345,6 +392,12 @@ func runAgent(cfg Config, logger *log.Logger, stopCh <-chan struct{}) {
 	dbPollInterval := 1 * time.Minute
 
 	for {
+		select {
+		case <-sigCtx.Done():
+			logger.Println("stopping (signal received)")
+			return
+		default:
+		}
 		if stopCh != nil {
 			select {
 			case <-stopCh:
@@ -433,13 +486,23 @@ func runAgent(cfg Config, logger *log.Logger, stopCh <-chan struct{}) {
 		if wait <= 0 {
 			continue
 		}
+		timer := time.NewTimer(wait)
 		if stopCh == nil {
-			time.Sleep(wait)
+			select {
+			case <-sigCtx.Done():
+				timer.Stop()
+				logger.Println("stopping (signal received)")
+				return
+			case <-timer.C:
+			}
 			continue
 		}
 
-		timer := time.NewTimer(wait)
 		select {
+		case <-sigCtx.Done():
+			timer.Stop()
+			logger.Println("stopping (signal received)")
+			return
 		case <-stopCh:
 			timer.Stop()
 			logger.Println("stopping")
@@ -511,7 +574,7 @@ func sendFacts(client *http.Client, cfg Config, facts FactsPayload) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -634,7 +697,7 @@ func sendMetrics(client *http.Client, cfg Config, payload MetricPayload) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -677,7 +740,7 @@ func sendNetworkMetrics(client *http.Client, cfg Config, timestamp string, iface
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))

@@ -299,7 +299,7 @@ func sendInventory(client *http.Client, cfg Config, payload ServerInventoryPaylo
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))

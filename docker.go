@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +36,12 @@ type ServerDockerIngestReq struct {
 
 const defaultDockerSocket = "/var/run/docker.sock"
 
+var (
+	dockerClientMu   sync.Mutex
+	dockerClientSock string
+	dockerHTTPClient *http.Client
+)
+
 func dockerSocketPath() string {
 	if p := strings.TrimSpace(os.Getenv("OMNIPULSE_DOCKER_SOCKET")); p != "" {
 		return p
@@ -47,10 +54,47 @@ func newDockerHTTPClient(sockPath string) *http.Client {
 		Timeout: 8 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				var d net.Dialer
+				d := net.Dialer{
+					Timeout:   3 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}
 				return d.DialContext(ctx, "unix", sockPath)
 			},
+			MaxIdleConns:          4,
+			MaxIdleConnsPerHost:   2,
+			MaxConnsPerHost:       4,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 8 * time.Second,
 		},
+	}
+}
+
+// getDockerHTTPClient returns a shared, bounded HTTP client for the Docker
+// Unix socket so idle connections are pooled and expired instead of leaking
+// a new http.Transport + Unix socket FD on every polling cycle.
+func getDockerHTTPClient(sockPath string) *http.Client {
+	dockerClientMu.Lock()
+	defer dockerClientMu.Unlock()
+
+	if dockerHTTPClient != nil && dockerClientSock == sockPath {
+		return dockerHTTPClient
+	}
+	if dockerHTTPClient != nil {
+		dockerHTTPClient.CloseIdleConnections()
+	}
+	dockerHTTPClient = newDockerHTTPClient(sockPath)
+	dockerClientSock = sockPath
+	return dockerHTTPClient
+}
+
+func closeDockerHTTPClient() {
+	dockerClientMu.Lock()
+	defer dockerClientMu.Unlock()
+
+	if dockerHTTPClient != nil {
+		dockerHTTPClient.CloseIdleConnections()
+		dockerHTTPClient = nil
+		dockerClientSock = ""
 	}
 }
 
@@ -60,7 +104,7 @@ func sendDockerToBackend(client *http.Client, cfg Config, logger *log.Logger) {
 		return
 	}
 
-	dClient := newDockerHTTPClient(sock)
+	dClient := getDockerHTTPClient(sock)
 	containers, err := collectDockerContainers(dClient)
 	if err != nil {
 		logger.Printf("docker collect error: %v", err)
@@ -71,20 +115,30 @@ func sendDockerToBackend(client *http.Client, cfg Config, logger *log.Logger) {
 		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
 		Containers: containers,
 	}
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, cfg.BaseURL+"/api/ingest/server-docker", bytes.NewReader(body))
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.BaseURL+"/api/ingest/server-docker", bytes.NewReader(body))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-Token", cfg.Token)
+	req.Header.Set("User-Agent", "omnipulse-agent/"+Version)
 
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Printf("docker ingest failed: %v", err)
 		return
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		logger.Printf("docker ingest error: status=%d body=%s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
 }
 
 func collectDockerContainers(dClient *http.Client) ([]DockerContainerItem, error) {
@@ -92,7 +146,7 @@ func collectDockerContainers(dClient *http.Client) ([]DockerContainerItem, error
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("docker API status=%d", resp.StatusCode)
@@ -158,7 +212,7 @@ func fetchContainerStats(dClient *http.Client, containerID string) (float64, int
 	if err != nil {
 		return 0, 0, 0
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	var stats struct {
 		CPUStats struct {
@@ -206,12 +260,12 @@ func sendDockerLogsToBackend(client *http.Client, cfg Config, logger *log.Logger
 		return
 	}
 
-	dClient := newDockerHTTPClient(sock)
+	dClient := getDockerHTTPClient(sock)
 	resp, err := dClient.Get("http://docker/containers/json")
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	var running []struct {
 		ID    string   `json:"Id"`
@@ -241,7 +295,7 @@ func sendDockerLogsToBackend(client *http.Client, cfg Config, logger *log.Logger
 			continue
 		}
 		rawBytes, _ := io.ReadAll(io.LimitReader(lResp.Body, 256*1024))
-		lResp.Body.Close()
+		drainAndClose(lResp.Body)
 
 		lines := parseDockerLogPayload(rawBytes)
 		for _, line := range lines {

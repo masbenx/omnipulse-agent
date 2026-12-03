@@ -197,7 +197,9 @@ func sendWatchdog(client *http.Client, cfg Config, payload WatchdogPayload) erro
 	}
 
 	url := cfg.BaseURL + "/api/ingest/server-watchdog"
-	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("new request: %w", err)
 	}
@@ -209,9 +211,9 @@ func sendWatchdog(client *http.Client, cfg Config, payload WatchdogPayload) erro
 	if err != nil {
 		return fmt.Errorf("post: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
-	if resp.StatusCode != 200 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("server returned %d", resp.StatusCode)
 	}
 	return nil

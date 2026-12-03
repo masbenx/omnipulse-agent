@@ -1,3 +1,10 @@
+## [Unreleased] - 2026-12-03
+### Fixed
+- Fix Unix socket File Descriptor (FD) leak to `/var/run/docker.sock` by reusing a shared, bounded `http.Client`/`http.Transport` with `IdleConnTimeout` instead of creating a new transport per polling cycle (`docker.go`).
+- Accept `2xx` (including `202 Accepted`) and apply staged cooldown backoff (`1m -> 5m -> 15m`) on `404`/`405` for `/api/ingest/network-flows` to prevent log spam against older backends (`network.go`).
+- Drain and close all HTTP response bodies (`drainAndClose`) across ingest senders so HTTP keep-alive connections are reused cleanly.
+- Add `exec.CommandContext` timeouts for `ss`, `journalctl`, and `tail`, filter `omnipulse-watcher` self-logs, cap log discovery entries, bound concurrent DBM/Storage polling with overlap guards, and handle `SIGINT`/`SIGTERM` graceful shutdown (`main.go`, `logs.go`, `dbm.go`, `storage.go`, `discovery.go`, `processes.go`, `watchdog.go`).
+
 ## [v1.2.170] - 2026-11-17
 ### Changed
 - Automated release via script.

@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,9 +48,52 @@ type StorageMetricIngestReq struct {
 	AdditionalMetrics map[string]any `json:"additional_metrics,omitempty"`
 }
 
+var (
+	storagePollRunning atomic.Bool
+	storageClientMu    sync.Mutex
+	storageHTTPClient  *http.Client
+)
+
+const maxConcurrentStoragePolls = 4
+
+func getStorageHTTPClient() *http.Client {
+	storageClientMu.Lock()
+	defer storageClientMu.Unlock()
+	if storageHTTPClient != nil {
+		return storageHTTPClient
+	}
+	storageHTTPClient = &http.Client{
+		Timeout: 6 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			MaxIdleConns:          8,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       30 * time.Second,
+			TLSHandshakeTimeout:   4 * time.Second,
+			ResponseHeaderTimeout: 6 * time.Second,
+		},
+	}
+	return storageHTTPClient
+}
+
+func closeStorageHTTPClient() {
+	storageClientMu.Lock()
+	defer storageClientMu.Unlock()
+	if storageHTTPClient != nil {
+		storageHTTPClient.CloseIdleConnections()
+		storageHTTPClient = nil
+	}
+}
+
 func fetchStorageConfigs(client *http.Client, cfg Config) ([]StorageConfigItem, error) {
 	endpoint := cfg.BaseURL + "/api/ingest/storage-instances/config"
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +103,7 @@ func fetchStorageConfigs(client *http.Client, cfg Config) ([]StorageConfigItem, 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("status=%d", resp.StatusCode)
@@ -70,6 +117,12 @@ func fetchStorageConfigs(client *http.Client, cfg Config) ([]StorageConfigItem, 
 }
 
 func pollAllStorage(client *http.Client, cfg Config, logger *log.Logger) {
+	if !storagePollRunning.CompareAndSwap(false, true) {
+		logger.Printf("storage poll skipped: previous cycle still running")
+		return
+	}
+	defer storagePollRunning.Store(false)
+
 	configs, err := fetchStorageConfigs(client, cfg)
 	if err != nil || len(configs) == 0 {
 		if err != nil {
@@ -78,18 +131,32 @@ func pollAllStorage(client *http.Client, cfg Config, logger *log.Logger) {
 		return
 	}
 
+	sem := make(chan struct{}, maxConcurrentStoragePolls)
+	var wg sync.WaitGroup
 	for _, st := range configs {
-		go pollSeaweedFSInstance(client, cfg, logger, st)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(item StorageConfigItem) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pollSeaweedFSInstance(client, cfg, logger, item)
+		}(st)
 	}
+	wg.Wait()
 }
 
 func pollSeaweedFSInstance(client *http.Client, cfg Config, logger *log.Logger, st StorageConfigItem) {
-	localClient := &http.Client{Timeout: 6 * time.Second}
+	localClient := getStorageHTTPClient()
 	metric := collectSeaweedFSMetrics(localClient, st)
 
-	body, _ := json.Marshal(metric)
+	body, err := json.Marshal(metric)
+	if err != nil {
+		return
+	}
 	endpoint := cfg.BaseURL + "/api/ingest/storage-metrics"
-	httpReq, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return
 	}
@@ -101,7 +168,7 @@ func pollSeaweedFSInstance(client *http.Client, cfg Config, logger *log.Logger, 
 		logger.Printf("storage metrics ingest failed [%s]: %v", st.Name, err)
 		return
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 }
 
 func collectSeaweedFSMetrics(localClient *http.Client, st StorageConfigItem) StorageMetricIngestReq {
@@ -124,7 +191,7 @@ func collectSeaweedFSMetrics(localClient *http.Client, st StorageConfigItem) Sto
 		metric.ErrorMessage = err.Error()
 		return metric
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 400 {
 		metric.ErrorMessage = fmt.Sprintf("master HTTP %d", resp.StatusCode)
@@ -179,7 +246,7 @@ func collectSeaweedFSMetrics(localClient *http.Client, st StorageConfigItem) Sto
 			metric.MasterLeader = cStatus.Leader
 			metric.IsQuorumOK = cStatus.Leader != ""
 		}
-		cResp.Body.Close()
+		drainAndClose(cResp.Body)
 	}
 
 	// Query volume server /status for disk usage & volume/file details if reachable
@@ -215,7 +282,7 @@ func collectSeaweedFSMetrics(localClient *http.Client, st StorageConfigItem) Sto
 					}
 				}
 			}
-			vResp.Body.Close()
+			drainAndClose(vResp.Body)
 		}
 	}
 	if metric.FileCount == 0 && volFileCount > 0 {
@@ -228,13 +295,13 @@ func collectSeaweedFSMetrics(localClient *http.Client, st StorageConfigItem) Sto
 
 	if st.S3EndpointURL != "" {
 		if s3Resp, err := localClient.Get(strings.TrimRight(st.S3EndpointURL, "/")); err == nil {
-			s3Resp.Body.Close()
+			drainAndClose(s3Resp.Body)
 			metric.S3Healthy = s3Resp.StatusCode < 500
 		}
 	}
 	if st.FilerEndpointURL != "" {
 		if fResp, err := localClient.Get(strings.TrimRight(st.FilerEndpointURL, "/")); err == nil {
-			fResp.Body.Close()
+			drainAndClose(fResp.Body)
 			metric.FilerHealthy = fResp.StatusCode < 500
 		}
 	}
