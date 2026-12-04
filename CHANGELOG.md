@@ -1,3 +1,7 @@
+## [v1.2.171] - 2026-12-04
+### Changed
+- Automated release via script.
+
 ## [Unreleased] - 2026-12-03
 ### Fixed
 - Fix Unix socket File Descriptor (FD) leak to `/var/run/docker.sock` by reusing a shared, bounded `http.Client`/`http.Transport` with `IdleConnTimeout` instead of creating a new transport per polling cycle (`docker.go`).
