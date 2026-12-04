@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,7 +47,60 @@ var (
 	receivedRegex = regexp.MustCompile(`bytes_received:(\d+)`)
 )
 
+var (
+	networkFlowsBackoffMu sync.Mutex
+	networkFlowsSkipUntil time.Time
+	networkFlowsNotFound  int
+	networkFlowsNowFunc   = time.Now
+)
+
+func resetNetworkFlowsBackoff() {
+	networkFlowsBackoffMu.Lock()
+	defer networkFlowsBackoffMu.Unlock()
+	networkFlowsSkipUntil = time.Time{}
+	networkFlowsNotFound = 0
+}
+
+func nextNetworkFlowsCooldown(count int) time.Duration {
+	switch {
+	case count <= 1:
+		return 1 * time.Minute
+	case count == 2:
+		return 5 * time.Minute
+	default:
+		return 15 * time.Minute
+	}
+}
+
+func shouldSkipNetworkFlows(now time.Time) bool {
+	networkFlowsBackoffMu.Lock()
+	defer networkFlowsBackoffMu.Unlock()
+	return !networkFlowsSkipUntil.IsZero() && now.Before(networkFlowsSkipUntil)
+}
+
+func recordNetworkFlowsNotFound(now time.Time) time.Duration {
+	networkFlowsBackoffMu.Lock()
+	defer networkFlowsBackoffMu.Unlock()
+	networkFlowsNotFound++
+	cooldown := nextNetworkFlowsCooldown(networkFlowsNotFound)
+	networkFlowsSkipUntil = now.Add(cooldown)
+	return cooldown
+}
+
+func recordNetworkFlowsSuccess() bool {
+	networkFlowsBackoffMu.Lock()
+	defer networkFlowsBackoffMu.Unlock()
+	wasBackedOff := networkFlowsNotFound > 0
+	networkFlowsNotFound = 0
+	networkFlowsSkipUntil = time.Time{}
+	return wasBackedOff
+}
+
 func sendNetworkFlowsToBackend(client *http.Client, cfg Config, logger *log.Logger) {
+	if shouldSkipNetworkFlows(networkFlowsNowFunc()) {
+		return
+	}
+
 	flows, err := collectNetworkFlows()
 	if err != nil {
 		// ss might not be available on all systems (e.g. non-linux)
@@ -57,22 +113,33 @@ func sendNetworkFlowsToBackend(client *http.Client, cfg Config, logger *log.Logg
 		return
 	}
 
+	_ = postNetworkFlows(client, cfg, logger, flows)
+}
+
+func postNetworkFlows(client *http.Client, cfg Config, logger *log.Logger, flows []NetworkFlowMetric) error {
+	now := networkFlowsNowFunc()
+	if shouldSkipNetworkFlows(now) {
+		return nil
+	}
+
 	payload := NetworkIngestReq{
-		Timestamp: time.Now().Format(time.RFC3339),
+		Timestamp: now.UTC().Format(time.RFC3339),
 		Flows:     flows,
 	}
 
 	data, err := json.Marshal(payload)
 	if err != nil {
 		logger.Printf("network flows marshal error: %v", err)
-		return
+		return err
 	}
 
 	url := fmt.Sprintf("%s/api/ingest/network-flows", strings.TrimSuffix(cfg.BaseURL, "/"))
-	req, err := http.NewRequest("POST", url, strings.NewReader(string(data)))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
 		logger.Printf("network flows request error: %v", err)
-		return
+		return err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -82,14 +149,27 @@ func sendNetworkFlowsToBackend(client *http.Client, cfg Config, logger *log.Logg
 	resp, err := client.Do(req)
 	if err != nil {
 		logger.Printf("network flows ingest failed: %v", err)
-		return
+		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		logger.Printf("network flows ingest error: status=%d body=%s", resp.StatusCode, string(body))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if recordNetworkFlowsSuccess() {
+			logger.Printf("network flows ingest recovered (status=%d)", resp.StatusCode)
+		}
+		return nil
 	}
+
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	msg := strings.TrimSpace(string(body))
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		cooldown := recordNetworkFlowsNotFound(now)
+		logger.Printf("network flows endpoint unavailable (status=%d), backing off for %s: %s", resp.StatusCode, cooldown, msg)
+		return fmt.Errorf("status=%d", resp.StatusCode)
+	}
+
+	logger.Printf("network flows ingest error: status=%d body=%s", resp.StatusCode, msg)
+	return fmt.Errorf("status=%d", resp.StatusCode)
 }
 
 func collectNetworkFlows() ([]NetworkFlowMetric, error) {
@@ -98,7 +178,9 @@ func collectNetworkFlows() ([]NetworkFlowMetric, error) {
 	// -n: numeric ports
 	// -i: internal info (rtt, retrans)
 	// -p: processes (requires root/sudo usually)
-	cmd := exec.Command("ss", "-tnip")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ss", "-tnip")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

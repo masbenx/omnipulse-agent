@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -57,7 +58,9 @@ func collectLogs(since time.Duration) ([]LogEntry, error) {
 func collectJournalctlLogs(since time.Duration) ([]LogEntry, error) {
 	// Convert duration to journalctl's --since format (e.g. "1 minutes ago")
 	sinceStr := fmt.Sprintf("%d seconds ago", int(since.Seconds()))
-	cmd := exec.Command("journalctl",
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "journalctl",
 		"--since", sinceStr,
 		"--output", "json",
 		"--no-pager",
@@ -96,7 +99,7 @@ func collectJournalctlLogs(since time.Duration) ([]LogEntry, error) {
 		if svc == "" {
 			svc = je.Comm
 		}
-		if svc == "omnipulse-agent" || svc == serviceName {
+		if svc == "omnipulse-agent" || svc == "omnipulse-watcher" || svc == serviceName {
 			continue
 		}
 
@@ -147,7 +150,9 @@ func collectSyslogFallback(since time.Duration) ([]LogEntry, error) {
 	if tailLines > 200 {
 		tailLines = 200
 	}
-	cmd := exec.Command("tail", "-n", strconv.Itoa(tailLines), target)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tail", "-n", strconv.Itoa(tailLines), target)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("tail %s: %w", target, err)
@@ -164,8 +169,8 @@ func collectSyslogFallback(since time.Duration) ([]LogEntry, error) {
 			continue
 		}
 
-		// Skip own agent logs
-		if strings.Contains(line, "omnipulse-agent") {
+		// Skip own agent/watcher logs
+		if strings.Contains(line, "omnipulse-agent") || strings.Contains(line, "omnipulse-watcher") {
 			continue
 		}
 
@@ -264,18 +269,21 @@ func sendLogs(client *http.Client, cfg Config, payload LogIngestPayload) error {
 	}
 
 	url := cfg.BaseURL + "/api/ingest/server-logs"
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-Token", cfg.Token)
+	req.Header.Set("User-Agent", "omnipulse-agent/"+Version)
 
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("server returned %d", resp.StatusCode)
@@ -301,7 +309,9 @@ func collectFileLogs(path string, since time.Duration) []LogEntry {
 		tailLines = 100
 	}
 
-	cmd := exec.Command("tail", "-n", strconv.Itoa(tailLines), path)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tail", "-n", strconv.Itoa(tailLines), path)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil

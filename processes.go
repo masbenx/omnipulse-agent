@@ -112,7 +112,9 @@ func sendProcesses(client *http.Client, cfg Config, payload ProcessesPayload) er
 	}
 
 	url := cfg.BaseURL + "/api/ingest/server-processes"
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveTimeout(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -123,7 +125,7 @@ func sendProcesses(client *http.Client, cfg Config, payload ProcessesPayload) er
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("server returned %d", resp.StatusCode)

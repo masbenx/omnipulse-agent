@@ -221,7 +221,7 @@ func sendServices(client *http.Client, cfg Config, services []DiscoveredService)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -274,9 +274,11 @@ func collectLogFiles() []DiscoveredLogFile {
 	return files
 }
 
+const maxDiscoveredLogFiles = 500
+
 // scanDir recursively scans a directory for .log files up to maxDepth
 func scanDir(dir string, depth, maxDepth int, files *[]DiscoveredLogFile, seen map[string]bool) {
-	if depth > maxDepth {
+	if depth > maxDepth || len(*files) >= maxDiscoveredLogFiles {
 		return
 	}
 
@@ -355,7 +357,7 @@ func sendLogDiscovery(client *http.Client, cfg Config, logFiles []DiscoveredLogF
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
@@ -385,7 +387,7 @@ func fetchMonitoredLogPaths(client *http.Client, cfg Config) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("status=%d", resp.StatusCode)
